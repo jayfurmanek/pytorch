@@ -2733,6 +2733,57 @@ class TestFlyDSLHTIDevice(TestCase):
             msg=f"{bad_launches} of {launches} launches differ from the idle-GPU output",
         )
 
+    @largeTensorTest("1GB", device="cuda")
+    @parametrize("hti", (False, True))
+    def test_lds_reads_complete_before_refill(self, device, hti):
+        import flydsl.compiler as flyc
+        import flydsl.expr as fx
+
+        from torch._inductor.kernel.vendored_templates.flydsl.kernels.gemm_gfx950 import (
+            GEMM_DTYPE_BF16,
+            gemm_gfx950,
+            infer_has_k_tail,
+            make_gemm_gfx950_param,
+        )
+
+        # Small tiles at shapes where, without lgkmcnt waits before the barriers,
+        # late LDS reads corrupt more than 10% of launches on an idle GPU.
+        m, n, k, tile_n = (4096, 8192, 1024, 128) if hti else (2048, 4096, 1024, 64)
+        param = make_gemm_gfx950_param(
+            dtype_id=GEMM_DTYPE_BF16,
+            tile_m=64,
+            tile_n=tile_n,
+            tile_k=64,
+            m_waves=2,
+            n_waves=2,
+            stages=2,
+            group_m=0,
+            use_half_tile_interleaved=hti,
+            a_is_transposed=False,
+            b_is_transposed=True,
+            has_k_tail=infer_has_k_tail(k, 64, 2, hti),
+        )
+
+        # Ternary products sum exactly in fp32, so any mismatch is a real error.
+        def ternary(rows, cols):
+            values = torch.randint(-1, 2, (rows, cols), device=device)
+            return values.to(torch.bfloat16)
+
+        a, b = ternary(m, k), ternary(n, k).t()
+        expected = (a.double() @ b.double()).to(torch.bfloat16)
+        out = torch.empty_like(expected)
+        args = [flyc.from_torch_tensor(t).mark_layout_dynamic() for t in (out, a, b)]
+        args.extend((param, fx.Stream(torch.cuda.current_stream(device).cuda_stream)))
+        launch = flyc.compile(gemm_gfx950, *args)
+
+        bad_launches = torch.zeros((), dtype=torch.int64, device=device)
+        launches = 1000
+        for _ in range(launches):
+            out.fill_(float("nan"))
+            launch(*args)
+            bad_launches += (out != expected).any()
+        self.assertEqual(bad_launches.item(), 0)
+
 
 instantiate_device_type_tests(TestFlyDSLHTIDevice, globals(), only_for="cuda")
 

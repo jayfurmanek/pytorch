@@ -492,10 +492,13 @@ def swizzled_contiguous_idx(idx0, idx1, layout, extent):
 
 # TODO: Move common ROCm synchronization and buffer-load helpers to FlyDSL.
 def __barrier(vmcnt=0):
+    # Another wave may refill LDS that this wave is still reading once the
+    # barrier releases it. The backend adds no wait for a barrier hidden in
+    # inline asm, so retire this wave's LDS reads (lgkmcnt) here.
     llvm.InlineAsmOp(
         None,
         [],
-        f"s_waitcnt vmcnt({vmcnt})\n\ts_barrier",
+        f"s_waitcnt vmcnt({vmcnt}) lgkmcnt(0)\n\ts_barrier",
         "",
         has_side_effects=True,
     )
@@ -503,6 +506,10 @@ def __barrier(vmcnt=0):
 
 def __waitcnt(vmcnt=0):
     llvm.InlineAsmOp(None, [], f"s_waitcnt vmcnt({vmcnt})", "", has_side_effects=True)
+
+
+def __lds_waitcnt():
+    llvm.InlineAsmOp(None, [], "s_waitcnt lgkmcnt(0)", "", has_side_effects=True)
 
 
 def buffer_load_lds_inline(rsrc, lds_ptr, global_offset, dma_bytes):
@@ -1662,6 +1669,9 @@ def gemm_hti_gfx950_kernel(
         b0 = load_b_fragment(0, 0, k_tile)
         a0 = load_a_fragment(0, 0, k_tile)
         async_load_a_to_lds(1, k_tile + 1, 1)
+        # The second wave group runs one barrier behind the first: its barrier
+        # here releases the first group to refill B half 0 of stage 0.
+        __lds_waitcnt()
         rocdl.s_barrier()
         consume(k_tile, c00, a0, b0)
         rocdl.s_barrier()
@@ -1692,6 +1702,8 @@ def gemm_hti_gfx950_kernel(
         consume(k_tile, c11, a1, b1)
         if const_expr(not prefetch_next):
             __waitcnt(0)
+        # As above, for the refill of B half 0 of stage 1.
+        __lds_waitcnt()
         rocdl.s_barrier()
 
         a0 = load_a_fragment(0, 1, k_tile + 1)
